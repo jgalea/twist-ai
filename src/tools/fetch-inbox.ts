@@ -63,6 +63,9 @@ type FetchInboxStructured = {
         userIds: number[]
         participantNames: string[]
         isUnread: boolean
+        isArchived?: boolean
+        lastActive?: string
+        snippet?: string
         conversationUrl: string
     }>
     unreadCount: number
@@ -72,30 +75,43 @@ type FetchInboxStructured = {
     totalConversations: number
 }
 
-/**
- * Helper function to load conversation details with participant information
- */
-async function loadConversationDetails(
-    client: Parameters<TwistTool<typeof ArgsSchema>['execute']>[1],
-    conversationIds: number[],
-): Promise<
-    Array<{
-        conversation: Conversation
-        participants: WorkspaceUser[]
-    }>
-> {
-    if (conversationIds.length === 0) {
-        return []
+// The Twist API accepts at most this many requests in a single batch call.
+const BATCH_REQUEST_LIMIT = 10
+
+const RECENT_CONVERSATION_DAYS = 7
+
+function chunk<T>(items: T[], size: number): T[][] {
+    const out: T[][] = []
+    for (let i = 0; i < items.length; i += size) {
+        out.push(items.slice(i, i + size))
     }
+    return out
+}
 
-    // Batch load all conversation metadata
-    const conversationCalls = conversationIds.map((id) =>
-        client.conversations.getConversation(id, { batch: true }),
-    )
-    const conversationResponses = await client.batch(...conversationCalls)
-    const conversations = conversationResponses.map((res) => res.data)
+type Client = Parameters<TwistTool<typeof ArgsSchema>['execute']>[1]
 
-    // Collect all unique user IDs from all conversations
+/**
+ * Load conversations by ID, in batches that respect the API's per-batch request limit.
+ */
+async function loadConversationsById(client: Client, ids: number[]): Promise<Conversation[]> {
+    const conversations: Conversation[] = []
+    for (const idChunk of chunk(ids, BATCH_REQUEST_LIMIT)) {
+        const responses = await client.batch(
+            ...idChunk.map((id) => client.conversations.getConversation(id, { batch: true })),
+        )
+        conversations.push(...responses.map((res) => res.data))
+    }
+    return conversations
+}
+
+/**
+ * Resolve participant names for the given conversations, one batched lookup per unique user.
+ */
+async function loadParticipants(
+    client: Client,
+    workspaceId: number,
+    conversations: Conversation[],
+): Promise<Array<{ conversation: Conversation; participants: WorkspaceUser[] }>> {
     const allUserIds = new Set<number>()
     for (const conv of conversations) {
         for (const userId of conv.userIds) {
@@ -103,25 +119,18 @@ async function loadConversationDetails(
         }
     }
 
-    // Batch load all user info
-    const workspaceId = conversations[0]?.workspaceId
-    if (!workspaceId) {
-        return conversations.map((conversation) => ({ conversation, participants: [] }))
+    const userMap: Record<number, WorkspaceUser> = {}
+    for (const idChunk of chunk(Array.from(allUserIds), BATCH_REQUEST_LIMIT)) {
+        const responses = await client.batch(
+            ...idChunk.map((userId) =>
+                client.workspaceUsers.getUserById({ workspaceId, userId }, { batch: true }),
+            ),
+        )
+        for (const res of responses) {
+            userMap[res.data.id] = res.data
+        }
     }
 
-    const userCalls = Array.from(allUserIds).map((userId) =>
-        client.workspaceUsers.getUserById({ workspaceId, userId }, { batch: true }),
-    )
-    const userResponses = await client.batch(...userCalls)
-    const userMap = userResponses.reduce(
-        (acc, res) => {
-            acc[res.data.id] = res.data
-            return acc
-        },
-        {} as Record<number, WorkspaceUser>,
-    )
-
-    // Map conversations to include their participants
     return conversations.map((conversation) => ({
         conversation,
         participants: conversation.userIds
@@ -130,10 +139,41 @@ async function loadConversationDetails(
     }))
 }
 
+/**
+ * Recently active conversations (read or unread), newest first. Without a date range, only
+ * conversations active in the last week are returned.
+ */
+async function loadRecentConversations(
+    client: Client,
+    workspaceId: number,
+    archiveFilter: 'active' | 'archived' | 'all',
+    since: Date,
+    until: Date | undefined,
+): Promise<Conversation[]> {
+    const lists: Conversation[][] = []
+    if (archiveFilter !== 'archived') {
+        lists.push(await client.conversations.getConversations({ workspaceId }))
+    }
+    if (archiveFilter !== 'active') {
+        lists.push(await client.conversations.getConversations({ workspaceId, archived: true }))
+    }
+    const seen = new Set<number>()
+    return lists
+        .flat()
+        .filter((c) => {
+            if (seen.has(c.id)) {
+                return false
+            }
+            seen.add(c.id)
+            return c.lastActive >= since && (!until || c.lastActive <= until)
+        })
+        .sort((a, b) => b.lastActive.getTime() - a.lastActive.getTime())
+}
+
 const fetchInbox = {
     name: ToolNames.FETCH_INBOX,
     description:
-        'Fetch inbox view with threads, conversations, unread counts, and unread IDs. Provides a complete picture of the inbox state. Use archiveFilter "all" to include threads marked as done alongside active threads.',
+        'Fetch inbox view with threads, conversations, unread counts, and unread IDs. Conversations (DMs) include every unread one plus recently active ones, read or unread, newest first, with participants, last-active time and latest message snippet. Without sinceDate, "recent" means the last 7 days. Use archiveFilter "all" to include threads and conversations marked as done alongside active ones.',
     parameters: ArgsSchema,
     outputSchema: FetchInboxOutputSchema.shape,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -180,24 +220,50 @@ const fetchInbox = {
             threads = unreadThreads
         }
 
-        // Load unread conversations if any exist
         const unreadConversationsOriginal = unreadConversationsDataResponse.data
-        const unreadConversationIds = unreadConversationsOriginal.map((uc) => uc.conversationId)
+        const unreadConversationIds = new Set(
+            unreadConversationsOriginal.map((uc) => uc.conversationId),
+        )
 
-        let conversationsWithDetails: Array<{
-            conversation: Conversation
-            participants: WorkspaceUser[]
-            isUnread: boolean
-        }> = []
+        // Unread conversations are always listed. Recently active ones (read or unread) fill
+        // the rest of the limit, newest first.
+        const since = sinceDate
+            ? new Date(sinceDate)
+            : new Date(Date.now() - RECENT_CONVERSATION_DAYS * 24 * 60 * 60 * 1000)
+        const recent = onlyUnread
+            ? []
+            : await loadRecentConversations(
+                  client,
+                  workspaceId,
+                  archiveFilter,
+                  since,
+                  untilDate ? new Date(untilDate) : undefined,
+              )
 
-        // Only load and display conversations if there are unread ones
-        if (unreadConversationIds.length > 0) {
-            const conversationDetails = await loadConversationDetails(client, unreadConversationIds)
-            conversationsWithDetails = conversationDetails.map((detail) => ({
-                ...detail,
-                isUnread: true,
-            }))
+        const selected = new Map<number, Conversation>()
+        for (const conv of recent) {
+            if (unreadConversationIds.has(conv.id) || selected.size < limit) {
+                selected.set(conv.id, conv)
+            }
         }
+        const missingUnreadIds = Array.from(unreadConversationIds).filter((id) => !selected.has(id))
+        for (const conv of await loadConversationsById(client, missingUnreadIds)) {
+            selected.set(conv.id, conv)
+        }
+
+        const conversationsWithDetails = (
+            await loadParticipants(
+                client,
+                workspaceId,
+                Array.from(selected.values()).sort(
+                    (a, b) => b.lastActive.getTime() - a.lastActive.getTime(),
+                ),
+            )
+        ).map((detail) => ({
+            ...detail,
+            isUnread: unreadConversationIds.has(detail.conversation.id),
+        }))
+        const unreadConversationCount = conversationsWithDetails.filter((c) => c.isUnread).length
 
         // Build text content
         const lines: string[] = [
@@ -207,10 +273,9 @@ const fetchInbox = {
             `**Unread Threads:** ${unreadThreads.length}`,
         ]
 
-        // Only add conversation counts if there are unread conversations
         if (conversationsWithDetails.length > 0) {
             lines.push(`**Total Conversations:** ${conversationsWithDetails.length}`)
-            lines.push(`**Unread Conversations:** ${conversationsWithDetails.length}`)
+            lines.push(`**Unread Conversations:** ${unreadConversationCount}`)
         }
 
         lines.push('')
@@ -249,7 +314,7 @@ const fetchInbox = {
             lines.push('')
         }
 
-        // Add conversations section only if there are unread conversations
+        // Add conversations section only if there are conversations to show
         if (conversationsWithDetails.length > 0) {
             lines.push(`## Conversations (${conversationsWithDetails.length})`)
             lines.push('')
@@ -264,12 +329,19 @@ const fetchInbox = {
                     `Conversation ${conversation.id}`
                 const unreadBadge = convDetail.isUnread ? ' 🔵' : ''
 
-                lines.push(`- ${conversationTitle}${unreadBadge} (ID: ${conversation.id})`)
+                const archivedBadge = conversation.archived ? ' [archived]' : ''
+                const lastActive = ` (last active ${conversation.lastActive.toISOString().slice(0, 16).replace('T', ' ')} UTC)`
+                lines.push(
+                    `- ${conversationTitle}${archivedBadge}${unreadBadge}${lastActive} (ID: ${conversation.id})`,
+                )
+                if (conversation.snippet) {
+                    lines.push(`  > ${conversation.snippet.replace(/\s+/g, ' ').slice(0, 200)}`)
+                }
             }
             lines.push('')
         }
 
-        if (unreadCount > 0 || conversationsWithDetails.length > 0) {
+        if (unreadCount > 0 || unreadConversationCount > 0) {
             lines.push('## Next Steps')
             lines.push('')
             lines.push('- Use `load-thread` to read specific threads with their comments')
@@ -307,6 +379,9 @@ const fetchInbox = {
                     userIds: conversation.userIds,
                     participantNames,
                     isUnread: cd.isUnread,
+                    isArchived: conversation.archived,
+                    lastActive: conversation.lastActive.toISOString(),
+                    ...(conversation.snippet && { snippet: conversation.snippet }),
                     conversationUrl:
                         conversation.url ??
                         getFullTwistURL({

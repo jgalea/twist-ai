@@ -17,6 +17,7 @@ const mockTwistApi = {
     conversations: {
         getUnread: jest.fn(),
         getConversation: jest.fn(),
+        getConversations: jest.fn(),
     },
     channels: {
         getChannel: jest.fn(),
@@ -31,6 +32,7 @@ const { FETCH_INBOX } = ToolNames
 describe(`${FETCH_INBOX} tool`, () => {
     beforeEach(() => {
         jest.clearAllMocks()
+        mockTwistApi.conversations.getConversations.mockResolvedValue([])
         // Mock batch to return responses with .data property
         mockTwistApi.batch.mockImplementation(async (...args: readonly unknown[]) => {
             const results = []
@@ -305,7 +307,7 @@ describe(`${FETCH_INBOX} tool`, () => {
                         lastObjIndex: 5,
                         snippet: 'Latest message',
                         snippetCreators: [TEST_IDS.USER_2],
-                        lastActive: new Date(),
+                        lastActive: new Date('2026-01-15T10:30:00Z'),
                         archived: false,
                         created: new Date(),
                         creator: TEST_IDS.USER_1,
@@ -321,7 +323,7 @@ describe(`${FETCH_INBOX} tool`, () => {
                     lastObjIndex: 3,
                     snippet: 'Project update',
                     snippetCreators: [TEST_IDS.USER_3],
-                    lastActive: new Date(),
+                    lastActive: new Date('2026-01-15T10:30:00Z'),
                     archived: false,
                     created: new Date(),
                     creator: TEST_IDS.USER_1,
@@ -621,6 +623,165 @@ describe(`${FETCH_INBOX} tool`, () => {
         })
     })
 
+    describe('recent conversations', () => {
+        const NOW = new Date('2026-01-15T12:00:00Z')
+
+        const makeConversation = (id: number, overrides: Record<string, unknown> = {}) => ({
+            id,
+            workspaceId: TEST_IDS.WORKSPACE_1,
+            userIds: [TEST_IDS.USER_1, TEST_IDS.USER_2],
+            messageCount: 4,
+            lastObjIndex: 4,
+            snippet: `Snippet ${id}`,
+            snippetCreators: [TEST_IDS.USER_2],
+            lastActive: new Date('2026-01-14T09:00:00Z'),
+            archived: false,
+            created: new Date('2025-12-01T00:00:00Z'),
+            creator: TEST_IDS.USER_1,
+            url: `https://twist.com/a/${TEST_IDS.WORKSPACE_1}/msg/${id}/`,
+            ...overrides,
+        })
+
+        beforeEach(() => {
+            jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] })
+            mockTwistApi.inbox.getInbox.mockResolvedValue([])
+            mockTwistApi.inbox.getCount.mockResolvedValue(0)
+            mockTwistApi.threads.getUnread.mockResolvedValue([])
+            mockTwistApi.conversations.getUnread.mockResolvedValue([])
+            mockTwistApi.workspaceUsers.getUserById.mockImplementation(
+                ({ userId }: { userId: number }) =>
+                    Promise.resolve({ id: userId, name: `User ${userId}` }) as never,
+            )
+        })
+
+        afterEach(() => {
+            jest.useRealTimers()
+        })
+
+        const getConversations = async (args: Record<string, unknown> = {}) => {
+            const result = await fetchInbox.execute(
+                {
+                    workspaceId: TEST_IDS.WORKSPACE_1,
+                    limit: 50,
+                    onlyUnread: false,
+                    archiveFilter: 'active',
+                    ...args,
+                } as never,
+                mockTwistApi,
+            )
+            return (result.structuredContent as { conversations: Array<Record<string, any>> })
+                .conversations
+        }
+
+        it('lists read conversations active in the last 7 days, newest first, with snippet', async () => {
+            mockTwistApi.conversations.getConversations.mockResolvedValue([
+                makeConversation(1, { lastActive: new Date('2026-01-10T09:00:00Z') }),
+                makeConversation(2, { lastActive: new Date('2026-01-14T09:00:00Z') }),
+                makeConversation(3, { lastActive: new Date('2025-12-01T09:00:00Z') }),
+            ] as never)
+
+            const conversations = await getConversations()
+
+            expect(conversations.map((c) => c.id)).toEqual([2, 1])
+            expect(conversations[0]).toMatchObject({
+                isUnread: false,
+                isArchived: false,
+                lastActive: '2026-01-14T09:00:00.000Z',
+                snippet: 'Snippet 2',
+                participantNames: [`User ${TEST_IDS.USER_1}`, `User ${TEST_IDS.USER_2}`],
+            })
+        })
+
+        it('keeps older unread conversations and flags them as unread', async () => {
+            mockTwistApi.conversations.getConversations.mockResolvedValue([
+                makeConversation(1),
+            ] as never)
+            mockTwistApi.conversations.getUnread.mockResolvedValue([
+                { conversationId: 9, objIndex: 1, directMention: false },
+            ])
+            mockTwistApi.conversations.getConversation.mockResolvedValue(
+                makeConversation(9, { lastActive: new Date('2025-06-01T00:00:00Z') }) as never,
+            )
+
+            const conversations = await getConversations()
+
+            expect(conversations.map((c) => [c.id, c.isUnread])).toEqual([
+                [1, false],
+                [9, true],
+            ])
+        })
+
+        it('respects sinceDate and untilDate', async () => {
+            mockTwistApi.conversations.getConversations.mockResolvedValue([
+                makeConversation(1, { lastActive: new Date('2025-12-05T00:00:00Z') }),
+                makeConversation(2, { lastActive: new Date('2025-12-20T00:00:00Z') }),
+                makeConversation(3, { lastActive: new Date('2026-01-14T00:00:00Z') }),
+            ] as never)
+
+            const conversations = await getConversations({
+                sinceDate: '2025-12-01',
+                untilDate: '2025-12-31',
+            })
+
+            expect(conversations.map((c) => c.id)).toEqual([2, 1])
+        })
+
+        it('caps recent conversations at the limit', async () => {
+            mockTwistApi.conversations.getConversations.mockResolvedValue([
+                makeConversation(1),
+                makeConversation(2),
+                makeConversation(3),
+            ] as never)
+
+            expect(await getConversations({ limit: 2 })).toHaveLength(2)
+        })
+
+        it('only returns unread conversations when onlyUnread is set', async () => {
+            mockTwistApi.conversations.getConversations.mockResolvedValue([
+                makeConversation(1),
+            ] as never)
+
+            expect(await getConversations({ onlyUnread: true })).toEqual([])
+            expect(mockTwistApi.conversations.getConversations).not.toHaveBeenCalled()
+        })
+
+        it('includes archived conversations only for archiveFilter all or archived', async () => {
+            mockTwistApi.conversations.getConversations.mockImplementation(
+                (args: { archived?: boolean }) =>
+                    Promise.resolve(
+                        args.archived
+                            ? [makeConversation(2, { archived: true })]
+                            : [makeConversation(1)],
+                    ) as never,
+            )
+
+            expect((await getConversations({ archiveFilter: 'active' })).map((c) => c.id)).toEqual([
+                1,
+            ])
+            expect(
+                (await getConversations({ archiveFilter: 'archived' })).map((c) => c.id),
+            ).toEqual([2])
+            const all = await getConversations({ archiveFilter: 'all' })
+            expect(all.map((c) => [c.id, c.isArchived])).toEqual([
+                [1, false],
+                [2, true],
+            ])
+        })
+
+        it('batches user lookups in groups of 10', async () => {
+            const userIds = Array.from({ length: 12 }, (_, i) => 100 + i)
+            mockTwistApi.conversations.getConversations.mockResolvedValue([
+                makeConversation(1, { userIds }),
+            ] as never)
+
+            await getConversations()
+
+            const sizes = mockTwistApi.batch.mock.calls.map((call) => call.length)
+            // inbox endpoints (4), user lookups (10 + 2), channel lookups (0)
+            expect(sizes).toEqual([4, 10, 2, 0])
+        })
+    })
+
     describe('missing URL fallback', () => {
         it('should construct threadUrl via getFullTwistURL when SDK omits url field', async () => {
             mockTwistApi.inbox.getInbox.mockResolvedValue([
@@ -699,7 +860,7 @@ describe(`${FETCH_INBOX} tool`, () => {
                 lastObjIndex: 5,
                 snippet: 'Latest message',
                 snippetCreators: [TEST_IDS.USER_2],
-                lastActive: new Date(),
+                lastActive: new Date('2026-01-15T10:30:00Z'),
                 archived: false,
                 created: new Date(),
                 creator: TEST_IDS.USER_1,
