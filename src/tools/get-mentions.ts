@@ -1,9 +1,18 @@
-import { type SearchResultType, getFullTwistURL } from '@todoist/twist-sdk'
+import {
+    type SearchResult,
+    type SearchResultType,
+    SearchResultSchema,
+    getFullTwistURL,
+} from '@todoist/twist-sdk'
 import { z } from 'zod'
 import { getToolOutput } from '../mcp-helpers.js'
 import type { TwistTool } from '../twist-tool.js'
 import { GetMentionsOutputSchema } from '../utils/output-schemas.js'
 import { ToolNames } from '../utils/tool-names.js'
+
+// The search endpoint is paged; scan a few pages to collect enough actual mentions.
+const SEARCH_PAGE_SIZE = 100
+const MAX_SEARCH_PAGES = 5
 
 const ArgsSchema = {
     workspaceId: z.number().describe('The workspace ID to search in.'),
@@ -20,6 +29,34 @@ const ArgsSchema = {
         .default(50)
         .describe('Maximum number of results to return.'),
     cursor: z.string().optional().describe('Cursor for pagination.'),
+}
+
+type Client = Parameters<TwistTool<typeof ArgsSchema>['execute']>[1]
+
+/**
+ * One page of search results. The SDK sends its pagination cursor as `cursor`, but the API
+ * reads `cursor_mark` and silently returns page one again, so the request goes through the
+ * batch endpoint with the parameter renamed.
+ */
+async function searchPage(
+    client: Client,
+    args: Parameters<Client['search']['search']>[0],
+): Promise<{ items: SearchResult[]; hasMore: boolean; nextCursorMark?: string }> {
+    const { cursor, ...rest } = args
+    const descriptor = client.search.search({ ...rest } as typeof args, { batch: true })
+    const params: Record<string, unknown> = { ...descriptor.params }
+    if (cursor) {
+        params.cursor_mark = cursor
+    }
+    const [response] = await client.batch({ ...descriptor, params })
+    const data = response?.data as
+        | { items?: unknown[]; hasMore?: boolean; nextCursorMark?: string }
+        | undefined
+    return {
+        items: (data?.items ?? []).map((item) => SearchResultSchema.parse(item)),
+        hasMore: data?.hasMore ?? false,
+        nextCursorMark: data?.nextCursorMark,
+    }
 }
 
 type GetMentionsStructured = {
@@ -54,18 +91,63 @@ const getMentions = {
     async execute(args, client) {
         const { workspaceId, channelIds, authorIds, dateFrom, dateTo, limit, cursor } = args
 
-        const response = await client.search.search({
-            workspaceId,
-            mentionSelf: true,
-            channelIds,
-            authorIds,
-            dateFrom,
-            dateTo,
-            limit,
-            cursor,
-        })
+        // The search endpoint rejects a request without a query, and in practice ignores
+        // mention_self and the date and author filters. Search for the user's own @-mention
+        // text, then apply the filters here.
+        const me = await client.users.getSessionUser()
+        const query = me.shortName.trim().split(/\s+/)[0] || me.name.trim().split(/\s+/)[0] || ''
+        const mentionNeedles = [me.shortName, me.name]
+            .map((n) => n.trim().replace(/\.+$/, '').toLowerCase())
+            .filter(Boolean)
+            .map((n) => `@${n}`)
+        const isMention = (snippet: string) => {
+            const text = snippet.toLowerCase()
+            return (
+                text.includes(`twist-mention://${me.id}`) ||
+                mentionNeedles.some((needle) => text.includes(needle))
+            )
+        }
+        const from = dateFrom ? new Date(`${dateFrom}T00:00:00Z`) : undefined
+        const to = dateTo ? new Date(`${dateTo}T23:59:59.999Z`) : undefined
 
-        const results = response.items.map((r) => ({
+        const items: SearchResult[] = []
+        const seenIds = new Set<string>()
+        let hasMore = false
+        let responseCursor: string | undefined = cursor
+        for (let page = 0; page < MAX_SEARCH_PAGES && items.length < limit; page++) {
+            const response = await searchPage(client, {
+                workspaceId,
+                query,
+                mentionSelf: true,
+                channelIds,
+                authorIds,
+                dateFrom,
+                dateTo,
+                limit: SEARCH_PAGE_SIZE,
+                cursor: responseCursor,
+            })
+            for (const r of response.items) {
+                if (
+                    !seenIds.has(r.id) &&
+                    isMention(r.snippet) &&
+                    (!channelIds || (r.channelId != null && channelIds.includes(r.channelId))) &&
+                    (!authorIds || authorIds.includes(r.snippetCreatorId)) &&
+                    (!from || r.snippetLastUpdated >= from) &&
+                    (!to || r.snippetLastUpdated <= to)
+                ) {
+                    seenIds.add(r.id)
+                    items.push(r)
+                }
+            }
+            hasMore = response.hasMore
+            responseCursor = response.nextCursorMark
+            if (!hasMore) {
+                break
+            }
+        }
+        // Whole pages are kept, so the cursor never skips results; the last page can push the
+        // count past the limit.
+        const results = items.map((r) => ({
             id: r.id,
             type: r.type,
             content: r.snippet,
@@ -76,9 +158,6 @@ const getMentions = {
             channelId: r.channelId ?? undefined,
             workspaceId,
         }))
-
-        const hasMore = response.hasMore
-        const responseCursor = response.nextCursorMark
 
         let userLookup: Record<number, string> = {}
         let channelLookup: Record<number, string> = {}
@@ -218,7 +297,7 @@ const getMentions = {
             }),
             totalResults: results.length,
             hasMore,
-            cursor: responseCursor,
+            cursor: hasMore ? responseCursor : undefined,
         }
 
         return getToolOutput({
